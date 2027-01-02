@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -133,15 +135,18 @@ void check_scan(int T, int H, int P, int N) {
     const auto a = host(dS, S.size()), b = host(dS1, S.size());
     std::vector<double> bd(b.begin(), b.end());
     report("ssd_scan one token at a time = the window", a, bd, 1e-6);
-    // a two-row window's state after its first row (a rejected draft's way back) = the first row scanned alone
+    // a scan aside (a drafted window): the state stays as it was, and scanning the kept rows from it again gives theirs
     float* dS2 = dev(s0);
-    float* dSnap = dev(std::vector<float>(s0.size()));
+    float* dNext = dev(std::vector<float>(s0.size()));
     float* dS3 = dev(s0);
-    ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS2, dy, 2, H, P, G, N, nullptr, dSnap, 0);
+    ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS2, dy, 2, H, P, G, N, nullptr, dNext);
+    const auto kept = host(dS2, S.size());
+    report("ssd_scan aside leaves the state", kept, std::vector<double>(s0.begin(), s0.end()), 1e-12);
+    ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS2, dy, 1, H, P, G, N, nullptr, dNext);
     ssd_scan(dx, ddt, ld_dt, dA, dD, ddb, dS3, dy, 1, H, P, G, N, nullptr);
-    const auto sn = host(dSnap, S.size()), one = host(dS3, S.size());
-    report("ssd_scan state after row 0 of 2 = row 0 alone", sn, std::vector<double>(one.begin(), one.end()), 1e-12);
-    for (float* p : {dx, ddt, dA, dD, ddb, dS, dS1, dy, dS2, dSnap, dS3}) cudaFree(p);
+    const auto again = host(dNext, S.size()), one = host(dS3, S.size());
+    report("ssd_scan of the kept row from the old state = that row alone", again, std::vector<double>(one.begin(), one.end()), 1e-12);
+    for (float* p : {dx, ddt, dA, dD, ddb, dS, dS1, dy, dS2, dNext, dS3}) cudaFree(p);
 }
 
 void check_norm() {
@@ -168,9 +173,11 @@ void check_norm() {
     for (float* p : {dy, dz, dw, dout}) cudaFree(p);
 }
 
-// `tensor`: the prompt chunk's kernel on the fp16 tensor cores (fp16 queries and probabilities) in place of the decode's.
-void check_attn(bool tensor, int T, int64_t pos0) {
-    const int NH = 32, NKV = 2, HD = 128;
+// The shared kernel's decode chunks and merge, its prompt block, or ops.cu's for the head counts it does not take.
+enum class Attn { Decode, Prompt, Other };
+
+void check_attn(Attn kind, int T, int64_t pos0, int NH = 32, int NKV = 2) {
+    const int HD = 128;
     const int64_t cells = pos0 + T;
     auto q = rnd((size_t) T * NH * HD), k = rnd((size_t) cells * NKV * HD), v = rnd((size_t) cells * NKV * HD);
     uint16_t *kc, *vc;
@@ -178,10 +185,25 @@ void check_attn(bool tensor, int T, int64_t pos0) {
     cudaMalloc((void**) &vc, (size_t) cells * NKV * HD * 2);
     float *dk = dev(k), *dv = dev(v), *dq = dev(q), *dout = dev(std::vector<float>((size_t) T * NH * HD));
     kv_write(dk, dv, kc, vc, 0, (int) cells, NKV, HD, nullptr);   // every cell, the window's own included
-    if (tensor)
-        basalt::kernels::attn128_prompt({dq, pos0, nullptr, {NH, NKV}, {kc, vc, cells, NKV * HD * 2}, dout}, T, nullptr);
-    else
+    if (kind == Attn::Other) {
         attn128(dq, kc, vc, dout, pos0, T, NH, NKV, nullptr);
+    } else if (kind == Attn::Prompt) {
+        basalt::kernels::attn128_prompt({dq, pos0, nullptr, {NH, NKV}, {kc, vc, cells, NKV * HD * 2}, dout}, T, nullptr);
+    } else {
+        std::vector<int32_t> at((size_t) T);
+        std::iota(at.begin(), at.end(), (int32_t) pos0);
+        int32_t* dat;
+        cudaMalloc((void**) &dat, (size_t) T * 4);
+        cudaMemcpy(dat, at.data(), (size_t) T * 4, cudaMemcpyHostToDevice);
+        float* scr;
+        cudaMalloc((void**) &scr, basalt::kernels::attn128_scratch_floats(T, NH) * 4);
+        basalt::kernels::Attn128Segs kv;
+        kv.c[0] = {kc, vc, cells, NKV * HD * 2};
+        basalt::kernels::attn128_chunks(dq, dat, {NH, NKV}, kv, cells, scr, T, nullptr);
+        basalt::kernels::attn128_merge({dat, nullptr, {NH, NKV}, scr, dout, nullptr}, T, nullptr);
+        cudaFree(dat);
+        cudaFree(scr);
+    }
     std::vector<double> ref((size_t) T * NH * HD);
     auto h16 = [](float x) { return (double) __half2float(__float2half(x)); };
     for (int t = 0; t < T; ++t)
@@ -205,11 +227,46 @@ void check_attn(bool tensor, int T, int64_t pos0) {
             }
         }
     char what[96];
-    std::snprintf(what, sizeof what, "attn128%s 32 heads / 2 KV, %d rows from cell %d", tensor ? " prompt" : "", T, (int) pos0);
-    report(what, host(dout, ref.size()), ref, tensor ? 1e-3 : 1e-4);
+    const char* name = kind == Attn::Decode ? "decode" : kind == Attn::Prompt ? "prompt" : "fallback";
+    std::snprintf(what, sizeof what, "attn128 %s %d heads / %d KV, %d rows from %d", name, NH, NKV, T, (int) pos0);
+    // the shared kernel rounds queries and probabilities to fp16; ops.cu's computes in fp32
+    report(what, host(dout, ref.size()), ref, kind == Attn::Other ? 1e-4 : 5e-4);
     for (float* p : {dk, dv, dq, dout}) cudaFree(p);
     cudaFree(kc);
     cudaFree(vc);
+}
+
+// A decode row's bits do not depend on the other rows of its window.
+void check_attn_window(int64_t pos0) {
+    const int NH = 32, NKV = 2, HD = 128, T = 8;
+    const int64_t cells = pos0 + T;
+    auto q = rnd((size_t) T * NH * HD), k = rnd((size_t) cells * NKV * HD);
+    uint16_t* kc;
+    cudaMalloc((void**) &kc, (size_t) cells * NKV * HD * 2);
+    float *dk = dev(k), *dq = dev(q), *dout = dev(std::vector<float>((size_t) T * NH * HD)), *scr;
+    kv_write(dk, dk, kc, kc, 0, (int) cells, NKV, HD, nullptr);
+    std::vector<int32_t> at((size_t) T);
+    std::iota(at.begin(), at.end(), (int32_t) pos0);
+    int32_t* dat;
+    cudaMalloc((void**) &dat, (size_t) T * 4);
+    cudaMemcpy(dat, at.data(), (size_t) T * 4, cudaMemcpyHostToDevice);
+    cudaMalloc((void**) &scr, basalt::kernels::attn128_scratch_floats(T, NH) * 4);
+    basalt::kernels::Attn128Segs kv;
+    kv.c[0] = {kc, kc, cells, NKV * HD * 2};
+    auto run = [&](int row, int n) {
+        basalt::kernels::attn128_chunks(dq + (size_t) row * NH * HD, dat + row, {NH, NKV}, kv, pos0 + row + n, scr, n, nullptr);
+        basalt::kernels::attn128_merge({dat + row, nullptr, {NH, NKV}, scr, dout + (size_t) row * NH * HD, nullptr}, n, nullptr);
+    };
+    run(0, T);
+    const auto whole = host(dout, (size_t) T * NH * HD);
+    for (int t = 0; t < T; ++t) run(t, 1);
+    const auto single = host(dout, whole.size());
+    const bool same = !std::memcmp(single.data(), whole.data(), whole.size() * 4);
+    std::printf("%-44s %s\n", "attn128 decode: 8 rows and one by one", same ? "ok" : "FAIL");
+    failures += !same;
+    for (float* p : {dk, dq, dout, scr}) cudaFree(p);
+    cudaFree(dat);
+    cudaFree(kc);
 }
 
 void check_relu2_and_sum() {
@@ -386,10 +443,15 @@ int main() {
     check_scan(37, 16, 40, 64);   // a head's last block holds fewer than 32 channels
     check_scan(20, 16, 8, 256);
     check_norm();
-    check_attn(false, 3, 37);
-    check_attn(true, 16, 0);
-    check_attn(true, 67, 37);
-    check_attn(true, 512, 1500);
+    check_attn(Attn::Decode, 3, 37);
+    check_attn(Attn::Decode, 8, 4000);   // rows of many chunks
+    check_attn_window(5000);
+    check_attn(Attn::Other, 3, 37, 6, 2);      // 3 query heads a KV head
+    check_attn(Attn::Other, 8, 600, 40, 8);    // 5
+    check_attn(Attn::Other, 2, 300, 64, 8);    // more query heads than the shared kernel takes
+    check_attn(Attn::Prompt, 16, 0);
+    check_attn(Attn::Prompt, 67, 37);
+    check_attn(Attn::Prompt, 512, 1500);
     check_relu2_and_sum();
     check_router();
     check_prompt_kernels();

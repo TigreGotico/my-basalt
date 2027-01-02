@@ -15,6 +15,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/prefill/expert_prompt.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/nemotronh/drafter.hpp"
 #include "models/nemotronh/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -56,7 +57,8 @@ public:
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     void end_prompt() override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
-    int max_window() const override { return mtp_ ? 2 : 1; }
+    int max_window() const override { return drafter_ ? drafter_->block() : mtp_ ? 2 : 1; }
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
 
@@ -100,7 +102,11 @@ private:
     /// word raised, its misses promoted.
     void finish_pending();
     void mtp_clear_to(int64_t cell);   // zeroes the MTP cache's cells [mtp_next_, cell), which nothing will write
-    void drop_draft(int64_t pos);
+    /// The last decode window kept its first `keep` rows: the Mamba-2 states and conv histories go back to where those rows
+    /// left them.  Nothing to do once settled, or for a window of one row.
+    void rewind(int keep);
+    /// rewind() for a read that starts at `pos` inside the last window, where no decode_kept said so.
+    void rewind_to(int64_t pos);
     const DevTensor* need(int layer, const char* suffix, std::string& err) const;
 
     NemotronModel& model_;
@@ -117,7 +123,9 @@ private:
     std::unique_ptr<Scratch> s_;
     Scratch* cur_ = nullptr;         // the pass's buffers: s_, or the prompt chunk's
     bool wide_ = false;              // the pass is a prompt chunk: its products are MMQ
-    bool prompt_attn_ = false;       // the pack's head counts suit the prompt's attention kernel
+    bool shared_attn_ = false;       // the pack's head counts suit the shared attention kernel (else ops.cu's)
+    int32_t* attn_pos_ = nullptr;    // 0, 1, .. context - 1
+    float* attn_scr_ = nullptr;      // a window's attention chunks
     int chunk_ = kPromptChunk;       // the rows of one prompt chunk
     // the prompt path (open when the pack's formats have MMQ products)
     std::unique_ptr<Scratch> ws_;
@@ -143,6 +151,7 @@ private:
     void* ex_scr_ = nullptr;         // native_expert_grouped's scratch
     float* ex_rows_ = nullptr;       // the rows the card's experts write, [kMaxSumRows][width]
     void* plan_dev_[2] = {nullptr, nullptr};
+    void resident_moe(int layer, const kernels::NativeExpertLayout& L, const float* lat, int T, float* esum);
     void begin_moe();                  // before a window's MoE layers
     core::ResidentExperts resident_;   // the experts' path while every one of them is on the card
     bool resident_on_ = false;         // this window takes it
@@ -182,10 +191,19 @@ private:
     float* me_ = nullptr;            // [rows][E]: its normed embeddings, then its normed hidden rows
     float* mcat_ = nullptr;          // [rows][2E]: eh_proj's input
     float* mlogits_ = nullptr;       // [n_vocab]: the draft's logits
-    float* ssm_snap_ = nullptr;      // a two-row window's Mamba-2 states after its first row
-    float* conv_snap_ = nullptr;     // and its conv histories
-    bool snap_rows_ = false;         // the pass running now writes the snapshots
-    bool snap_valid_ = false;        // the last decode window wrote them
+    // taking back a drafted window's rejected rows: its scans write the states aside, and the kept rows are scanned again
+    // from the states before it
+    bool open_rewind(std::string& err);
+    float* ssm_next_ = nullptr;      // the states a window's scans write aside; after it, the states before it
+    float* hist_old_ = nullptr;      // [n_mamba][K-1][conv_dim]: the conv histories before it
+    float* kept_in_ = nullptr;       // [n_mamba][kMaxWindow][conv_dim]: its rows into the conv
+    float* kept_xbc_ = nullptr;      // [n_mamba][kMaxWindow][conv_dim]: and out of it
+    float* kept_dt_ = nullptr;       // [n_mamba][kMaxWindow][heads]: and their time steps
+    bool aside_ = false;             // the pass running now writes aside
+    bool rewindable_ = false;        // the last decode window did
+    // the block drafter
+    std::unique_ptr<Drafter> drafter_;
+    int drafts_pending_ = 0;
     int64_t last_pos0_ = -1;         // the last decode window's first position, rows and tokens
     int last_T_ = 0;
     std::vector<int32_t> last_tokens_;

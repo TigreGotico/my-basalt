@@ -14,6 +14,20 @@
 
 namespace basalt::models::nemotronh {
 
+/// The pack's DFlash 2 drafter (meta.dflash2); n_layers 0 without one.
+/// A drafter matrix's type besides BF16: Q8_0 as window_gemm.hpp's Q8 planes (no ggml type has this layout), or
+/// NVFP4 in planes (nvfp4_planes.hpp) with its scale in the matrix's `.scale`.
+constexpr int kQ8Planes = 1000, kNvfp4Planes = 45;
+
+struct DraftGeometry {
+    int n_layers = 0, block = 0, conv_group = 0, rank = 0, top_k = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0;
+    int32_t mask_id = 0;
+    int64_t window = 0;
+    float rope_theta = 0.f, eps = 0.f;
+    bool causal = false;
+    std::vector<int> taps;   ///< the model's layers whose residual it reads
+};
+
 struct Geometry {
     int n_layers = 0;
     int n_embd = 0, n_vocab = 0;
@@ -28,6 +42,7 @@ struct Geometry {
     int64_t context_length = 0;
     std::string kinds;                              ///< one letter a layer
     std::string nextn_kinds;                        ///< the MTP block's layers after the main stack ('' without one)
+    DraftGeometry draft;
 
     int ssm_head_dim() const { return ssm_heads > 0 ? ssm_inner / ssm_heads : 0; }
     int conv_dim() const { return ssm_inner + 2 * ssm_groups * ssm_state; }

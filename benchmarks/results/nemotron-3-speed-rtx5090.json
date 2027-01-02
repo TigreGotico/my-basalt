@@ -1,0 +1,26 @@
+{
+ "model": "Nemotron-Labs Cascade 3 30B-A3B, NVFP4",
+ "hardware": "an RTX 5090 at 600 W",
+ "unit": "output tokens per second",
+ "by_prompt": {
+  "method": "One greedy request of 300 output tokens (temperature 0) after a long prompt, sent twice; the second reply is timed at the client, from its first token to its last. Default settings, 32,768 tokens of context, no other program on the card. The prompts of llama.cpp are one token longer.",
+  "prompt_tokens": [201, 4060, 15190, 30697],
+  "columns": [
+   {"name": "Dolerite", "revision": "6380caa78", "flags": "--spec 0",
+    "runs": [[365.8, 358.4, 342.5, 321.7], [366.2, 358.8, 342.9, 321.9]]},
+   {"name": "llama.cpp, Q8_0 with Q4_0 experts", "revision": "7635c1fd4", "flags": "-fa on -ub 2048 -b 2048",
+    "runs": [[372.8, 362.6, 360.0, 351.1]]},
+   {"name": "llama.cpp, Q4_0", "revision": "7635c1fd4", "flags": "-fa on -ub 2048 -b 2048",
+    "runs": [[423.1, 408.6, 405.2, 392.2]]}
+  ]
+ },
+ "by_text": {
+  "method": "One request of 600 output tokens after a short prompt, at temperature 0.6 with seed 1. Each value is the mean of two requests.",
+  "revision": "b8e6ae8ca",
+  "rows": [
+   {"text": "Code", "plain": [350.0, 353.6], "drafter": [441.6, 449.7]},
+   {"text": "English prose", "plain": [353.6, 353.2], "drafter": [357.7, 356.7]},
+   {"text": "Portuguese prose", "plain": [353.0, 353.0], "drafter": [316.5, 313.7]}
+  ]
+ }
+}

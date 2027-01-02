@@ -467,7 +467,7 @@ prefill-until.doc = {binary = "CLI", text = "Batch the first P prompt positions;
 spec-corrupt.flag = {value = "N", type = "int", default = 0, models = ["qwen4exp"], by_hand = true}
 spec-corrupt.help = "replace every Nth draft with a wrong token, to test rejection"
 spec-corrupt.doc = {binary = "CLI", text = "Replace every Nth draft with a wrong token, to test rejection."}
-spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next"], by_hand = true}
+spec-oracle.flag = {value = "FILE", type = "string", models = ["qwen4exp", "deepseek41", "hy4flash", "glm5next", "nemotronh"], by_hand = true}
 spec-oracle.help = "with --spec N on a pack without a drafter: draft from the expected continuation\nin FILE (the verify exactness test)"
 spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
 version.flag = {command = true}

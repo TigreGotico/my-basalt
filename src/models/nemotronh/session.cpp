@@ -18,6 +18,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
@@ -26,6 +27,7 @@
 #include "models/nemotronh/model.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -45,14 +47,6 @@ int max_input(const Geometry& g) {
 
 }  // namespace
 
-uint64_t state_bytes(const Geometry& g, uint64_t context) {
-    const uint64_t nm = (uint64_t) g.count('M'), na = (uint64_t) g.count('*');
-    const uint64_t ssm = nm * (uint64_t) g.ssm_heads * g.ssm_head_dim() * g.ssm_state * sizeof(float);
-    const uint64_t conv = nm * (uint64_t) std::max(g.ssm_conv - 1, 0) * g.conv_dim() * sizeof(float);
-    const uint64_t kv = na * 2ull * context * (uint64_t) g.n_head_kv * g.head_dim * sizeof(uint16_t);
-    return ssm + conv + kv;
-}
-
 uint64_t window_scratch_bytes(const Geometry& g, int T) {
     const uint64_t t = (uint64_t) T;
     const uint64_t floats = t * (4ull * g.n_embd + g.in_proj_rows() + g.conv_dim() + 2ull * g.ssm_inner + 2ull * g.n_head * g.head_dim +
@@ -61,7 +55,8 @@ uint64_t window_scratch_bytes(const Geometry& g, int T) {
                             (uint64_t) kMaxSumRows * g.expert_io();
     const uint64_t q8 = t * (uint64_t) max_input(g) / 32 * 36 + t * (uint64_t) g.expert_io() / 32 * 36;
     const uint64_t logits = (uint64_t) kMaxWindow * g.n_vocab * sizeof(float);
-    return floats * sizeof(float) + q8 + kernels::native_expert_scratch_bytes(kMaxSumRows, std::max(g.n_ff_exp, 32)) + logits;
+    const uint64_t attn = kernels::attn128_heads_ok(g.n_head, g.n_head_kv) ? kernels::attn128_scratch_floats(kMaxWindow, g.n_head) * sizeof(float) : 0;
+    return floats * sizeof(float) + attn + q8 + kernels::native_expert_scratch_bytes(kMaxSumRows, std::max(g.n_ff_exp, 32)) + logits;
 }
 
 NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model_(model), g_(model.geo()) {
@@ -92,8 +87,8 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
         mamba_index_.push_back(g.kind(l) == 'M' ? nm++ : -1);
         attn_index_.push_back(g.kind(l) == '*' ? na++ : -1);
     }
+    shared_attn_ = kernels::attn128_heads_ok(g.n_head, g.n_head_kv);
     mtp_ = model.mtp_on();
-    prompt_attn_ = kernels::attn128_heads_ok(g.n_head, g.n_head_kv);
     if (mtp_) mtp_attn_ = na++;   // the MTP block's attention keeps a cache of its own after the stack's
     const size_t ssm = (size_t) nm * g.ssm_heads * g.ssm_head_dim() * g.ssm_state;
     const size_t conv = (size_t) nm * std::max(g.ssm_conv - 1, 0) * g.conv_dim();
@@ -103,9 +98,11 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
         (kv && (!ck(cudaMalloc(reinterpret_cast<void**>(&kv_k_), kv * sizeof(uint16_t)), "the KV cache", err) ||
                 !ck(cudaMalloc(reinterpret_cast<void**>(&kv_v_), kv * sizeof(uint16_t)), "the KV cache", err))))
         return;
-    if (mtp_ && ((ssm && !ck(cudaMalloc(reinterpret_cast<void**>(&ssm_snap_), ssm * sizeof(float)), "the drafted window's states", err)) ||
-                 (conv && !ck(cudaMalloc(reinterpret_cast<void**>(&conv_snap_), conv * sizeof(float)), "the drafted window's histories", err))))
-        return;
+    if ((mtp_ || model.drafter_on()) && !open_rewind(err)) return;
+    if (model.drafter_on()) {   // before the prompt path: the expert tier takes what is left
+        drafter_ = std::make_unique<Drafter>();
+        if (!drafter_->open(model, err)) return;
+    }
     reset_states();
     s_ = std::make_unique<Scratch>();
     const int T = kMaxWindow, W = g.expert_io();
@@ -116,6 +113,13 @@ NemotronSession::NemotronSession(NemotronModel& model, std::string& err) : model
         if (!ck(cudaMalloc(reinterpret_cast<void**>(q), n * sizeof(float)), "the window scratch", err)) return;
     }
     if (!err.empty()) return;
+    std::vector<int32_t> at(context_);   // attn128 reads its rows' positions from the card
+    std::iota(at.begin(), at.end(), 0);
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&attn_pos_), context_ * sizeof(int32_t)), "the attention's positions", err) ||
+        !ck(cudaMemcpy(attn_pos_, at.data(), context_ * sizeof(int32_t), cudaMemcpyHostToDevice), "the attention's positions", err) ||
+        (shared_attn_ && !ck(cudaMalloc(reinterpret_cast<void**>(&attn_scr_), kernels::attn128_scratch_floats(T, g.n_head) * sizeof(float)),
+                             "the attention's scratch", err)))
+        return;
     if (!ck(cudaMalloc(&dq8_, (size_t) T * max_input(g) / 32 * 36), "the q8_1 rows", err) ||
         !ck(cudaMalloc(&x_q8_, (size_t) T * W / 32 * 36), "the experts' q8_1 rows", err) ||
         !ck(cudaMalloc(&ex_scr_, kernels::native_expert_scratch_bytes(kMaxSumRows, std::max(g.n_ff_exp, 32))), "the experts' scratch", err) ||
@@ -293,12 +297,14 @@ NemotronSession::~NemotronSession() {
     if (s_)
         for (void* p : s_->blocks) cudaFree(p);
     for (void* p : {(void*) ssm_state_, (void*) conv_hist_, (void*) kv_k_, (void*) kv_v_, dq8_, x_q8_, ex_scr_, plan_dev_[0], plan_dev_[1],
-                    (void*) pick_, (void*) lp_, (void*) lp_pick_})
+                    (void*) pick_, (void*) lp_, (void*) lp_pick_, (void*) attn_pos_,
+                    (void*) attn_scr_})
         if (p) cudaFree(p);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
     if (pend_) finish_pending();
-    for (void* q : {(void*) hring_, (void*) mh_, (void*) mx_, (void*) me_, (void*) mcat_, (void*) mlogits_, (void*) ssm_snap_, (void*) conv_snap_})
+    for (void* q : {(void*) hring_, (void*) mh_, (void*) mx_, (void*) me_, (void*) mcat_, (void*) mlogits_, (void*) ssm_next_,
+                    (void*) hist_old_, (void*) kept_in_, (void*) kept_xbc_, (void*) kept_dt_})
         if (q) cudaFree(q);
     if (h_join_) cudaFreeHost(h_join_);
     if (ids_ready_) cudaEventDestroy(ids_ready_);
@@ -310,23 +316,6 @@ NemotronSession::~NemotronSession() {
     for (void* q : mmq_pad_) cudaFree(q);
     if (h_wids_) cudaFreeHost(h_wids_);
     if (stream_) cudaStreamDestroy(stream_);
-}
-
-void NemotronSession::finish_pending() {
-    if (!pend_ || !pend_->on) return;
-    core::ExpertTier* tier = model_.tier();
-    tier->finish_cpu();
-    pend_->jw.raise();
-    tier->promote(pend_->layer, pend_->lk);
-    pend_->on = false;
-}
-
-void NemotronSession::reset_states() {
-    snap_valid_ = false;   // a snapshot belongs to the conversation that ends here
-    const Geometry& g = g_;
-    const int nm = g.count('M');
-    if (ssm_state_) cudaMemsetAsync(ssm_state_, 0, (size_t) nm * g.ssm_heads * g.ssm_head_dim() * g.ssm_state * sizeof(float), stream_);
-    if (conv_hist_) cudaMemsetAsync(conv_hist_, 0, (size_t) nm * std::max(g.ssm_conv - 1, 0) * g.conv_dim() * sizeof(float), stream_);
 }
 
 const DevTensor* NemotronSession::need(int layer, const char* suffix, std::string& err) const {
@@ -418,16 +407,20 @@ bool NemotronSession::mamba(int layer, int mi, const float* normed, float* out, 
     float* state = ssm_state_ + (size_t) mi * H * P * N;
     const float* xbc_in = s->zxbcdt + I;   // z | xBC | dt
     mamba_conv(xbc_in, R, (const float*) cw->ptr, (const float*) cb->ptr, hist, s->xbc, T, C, K, stream_);
-    float* snap = nullptr;
-    if (snap_rows_) {   // the history and the state after the window's first row, for a draft the next window drops
-        float* hsnap = conv_snap_ + (size_t) mi * std::max(K - 1, 0) * C;
-        cudaMemcpyAsync(hsnap, hist, (size_t) std::max(K - 1, 0) * C * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
-        conv_hist_update(hsnap, xbc_in, R, 1, C, K, stream_);
-        snap = ssm_snap_ + (size_t) mi * H * P * N;
+    float* next = nullptr;
+    if (aside_) {   // what taking rows back needs: the history as it was, this window's rows, and its states aside
+        const size_t at = (size_t) mi * kMaxWindow, row = (size_t) C * sizeof(float);
+        cudaMemcpyAsync(hist_old_ + (size_t) mi * std::max(K - 1, 0) * C, hist, (size_t) std::max(K - 1, 0) * row,
+                        cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpy2DAsync(kept_in_ + at * C, row, xbc_in, (size_t) R * sizeof(float), row, T, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpyAsync(kept_xbc_ + at * C, s->xbc, (size_t) T * row, cudaMemcpyDeviceToDevice, stream_);
+        cudaMemcpy2DAsync(kept_dt_ + at * H, H * sizeof(float), s->zxbcdt + I + C, (size_t) R * sizeof(float), H * sizeof(float), T,
+                          cudaMemcpyDeviceToDevice, stream_);
+        next = ssm_next_ + (size_t) mi * H * P * N;
     }
     conv_hist_update(hist, xbc_in, R, T, C, K, stream_);
     ssd_scan(s->xbc, s->zxbcdt + I + C, R, (const float*) a->ptr, (const float*) d->ptr, (const float*) dtb->ptr, state, s->y, T, H, P,
-             G, N, stream_, snap, 0);
+             G, N, stream_, next);
     gated_group_norm(s->y, s->zxbcdt, R, (const float*) nw->ptr, s->yn, T, I, G, g.rms_eps, stream_);
     return proj(outp, s->yn, out, T, E, I, err);
 }
@@ -448,10 +441,17 @@ bool NemotronSession::attention(int layer, int ai, const float* normed, float* o
     uint16_t* vc = kv_v_ + (size_t) ai * layer_cells;
     kv_write(s->k, s->v, kc, vc, pos, T, NKV, HD, stream_);
     // by the pass, not the chunk: a row's bits do not depend on how long the prompt's tail is
-    if (!wide_ || !prompt_attn_)
+    if (!shared_attn_) {
         attn128(s->q, kc, vc, s->ao, pos, T, NH, NKV, stream_);
-    else
+    } else if (wide_) {
         kernels::attn128_prompt({s->q, pos, nullptr, {NH, NKV}, {kc, vc, (int64_t) context_, NKV * HD * 2}, s->ao}, T, stream_);
+    } else {   // each row in chunks of its keys, whatever the window's width
+        kernels::Attn128Segs kv;
+        kv.c[0] = {kc, vc, (int64_t) context_, NKV * HD * 2};
+        const int32_t* rows_at = attn_pos_ + pos;
+        kernels::attn128_chunks(s->q, rows_at, {NH, NKV}, kv, pos + T, attn_scr_, T, stream_);
+        kernels::attn128_merge({rows_at, nullptr, {NH, NKV}, attn_scr_, s->ao, nullptr}, T, stream_);
+    }
     return proj(wo, s->ao, out, T, E, NH * HD, err);
 }
 
@@ -491,14 +491,18 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
     ra.weight_scale = g.expert_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
     kernels::router(normed, (const float*) gate->ptr, (const float*) bias->ptr, T, ra, s->rlogits, s->rids, s->rweights, stream_);
-    // the experts' input: the latent projection of the normed row, or the row itself in whole tiles
-    const float* lat = s->latent;
+    // the experts' input: the latent projection of the normed row, or the row itself (padded to whole tiles when it is
+    // not whole tiles already)
+    const float* lat = !lat_down && W == E ? normed : s->latent;
     if (lat_down) {
         if (!proj(lat_down, normed, s->latent, T, W, E, err)) return false;
-    } else if (!ck(cudaMemcpy2DAsync(s->latent, (size_t) W * sizeof(float), normed, (size_t) E * sizeof(float), (size_t) E * sizeof(float), T,
-                                     cudaMemcpyDeviceToDevice, stream_), "the experts' rows", err)) {
-        return false;
+    } else if (W != E) {
+        if (!ck(cudaMemcpy2DAsync(s->latent, (size_t) W * sizeof(float), normed, (size_t) E * sizeof(float), (size_t) E * sizeof(float),
+                                  T, cudaMemcpyDeviceToDevice, stream_), "the experts' rows", err))
+            return false;
+        kernels::pdl_state().plain = 1;   // a launch after a copy waits for it
     }
+    float* esum = !lat_up && W == E ? out : s->esum;   // the experts' sum: the layer's output where no projection follows
     // the shared expert on the normed row, on the card while the host and the CPU work on the routed experts
     const auto shared_expert = [&] {
         if (!sh_up || !sh_down) return true;
@@ -510,10 +514,12 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
     // the experts' sum back to the model's width, and the shared expert beside it
     const auto join = [&] {
         if (lat_up) {
-            if (!proj(lat_up, s->esum, out, T, E, W, err)) return false;
-        } else if (!ck(cudaMemcpy2DAsync(out, (size_t) E * sizeof(float), s->esum, (size_t) W * sizeof(float), (size_t) E * sizeof(float),
-                                         T, cudaMemcpyDeviceToDevice, stream_), "the expert sum", err)) {
-            return false;
+            if (!proj(lat_up, esum, out, T, E, W, err)) return false;
+        } else if (W != E) {
+            if (!ck(cudaMemcpy2DAsync(out, (size_t) E * sizeof(float), esum, (size_t) W * sizeof(float), (size_t) E * sizeof(float),
+                                      T, cudaMemcpyDeviceToDevice, stream_), "the expert sum", err))
+                return false;
+            kernels::pdl_state().plain = 1;
         }
         if (sh_up && sh_down) kernels::add_scaled(out, s->aux, nullptr, (int64_t) T * E, stream_);
         return true;
@@ -521,14 +527,7 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
     if (resident_on_) {
         if (!shared_expert()) return false;
         finish_pending();
-        for (int t0 = 0; t0 < T; t0 += kBlockTokens) {
-            const int nt = std::min(kBlockTokens, T - t0);
-            kernels::native_quantize_q8_1(lat + (size_t) t0 * W, x_q8_, W, nt, stream_);
-            resident_.run(layer, L, s->rids + (size_t) t0 * K, nt, K, x_q8_, ex_scr_, ex_rows_, stream_);
-            RowPtrs rp{};
-            for (int r = 0; r < nt * K; ++r) rp.p[r] = ex_rows_ + (size_t) r * W;
-            weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, W, s->esum + (size_t) t0 * W, stream_);
-        }
+        resident_moe(layer, L, lat, T, esum);
         return join();
     }
     if (!ck(cudaMemcpyAsync(h_ids_, s->rids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "expert ids", err) ||
@@ -621,7 +620,7 @@ bool NemotronSession::moe(int layer, const float* normed, float* out, int T, std
             jw.armed = true;
             kernels::wait_flag_ge((const uint32_t*) d_join_, jw.value, stream_);
         }
-        weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, W, s->esum + (size_t) t0 * W, stream_);
+        weighted_sum_block(rp, s->rweights + (size_t) t0 * K, nt, K, W, esum + (size_t) t0 * W, stream_);
         if (cpu && !reading && T <= kBlockTokens && layer < g_.n_layers && (ran_sizes_ >> T & 1) != 0) {
             // the host goes on queueing the layers that follow, all behind the word; the CPU's share ends before the next
             // wait on the host (finish_pending)
@@ -661,6 +660,8 @@ bool NemotronSession::run(const int32_t* tokens, int T, int64_t pos, int logit_r
     wide_ = false;
     if (!embed(tokens, T, cur_->x, err)) return false;
     begin_moe();
+    // each kernel of the pass may start while the one before it finishes; the first follows the embedding's copy
+    const kernels::PdlScope pdl(true, true);
     return layers(T, pos, logit_rows, err) && (!resident_on_ || resident_.queue_counts(stream_, err));
 }
 
@@ -685,11 +686,16 @@ bool NemotronSession::run_span(const int32_t* tokens, int T, int64_t pos, std::s
     cur_ = ws_.get();
     wide_ = true;
     bool ok = embed(tokens, T, sx_, err);
+    // the drafter attends to its window of rows: the span's earlier ones are out of every block's reach
+    const int tapped = drafter_ ? (int) std::min<int64_t>(T, drafter_->window()) : 0;
     for (int l = 0; ok && l < g.n_layers; ++l) {
         const char k = g.kind(l);
         ok = k == 'E' ? span_moe(l, sx_, T, err)
                       : span_mixer(l, k, k == 'M' ? mamba_index_[(size_t) l] : k == '*' ? attn_index_[(size_t) l] : -1, sx_, T, pos, err);
+        if (const int j = ok && drafter_ ? drafter_->tap_of(l) : -1; j >= 0)
+            drafter_->tap(j, sx_ + (size_t) (T - tapped) * E, 0, tapped, stream_);
     }
+    if (ok && drafter_) drafter_->commit(pos + T - tapped, tapped, stream_);
     if (ok) {
         const DevTensor *on = need(-1, "output_norm.weight", err), *head = need(-1, "output.weight", err);
         ok = on && head;
@@ -843,6 +849,7 @@ bool NemotronSession::layers(int T, int64_t pos, int logit_rows, std::string& er
             return false;
         }
         kernels::add_scaled(s->x, s->mix, nullptr, (int64_t) T * E, stream_);
+        if (const int j = drafter_ ? drafter_->tap_of(l) : -1; j >= 0) drafter_->tap(j, s->x, 0, T, stream_);
     }
     const DevTensor* on = need(-1, "output_norm.weight", err);
     const DevTensor* head = need(-1, "output.weight", err);
@@ -863,20 +870,6 @@ bool NemotronSession::layers(int T, int64_t pos, int logit_rows, std::string& er
     return ck(cudaGetLastError(), "the forward pass", err);
 }
 
-// The Mamba-2 states and conv histories at `pos`: when the last window's draft was dropped they go back to where its first
-// row left them. A decode window and a prompt chunk both start here, because a reply can end on a dropped draft.
-void NemotronSession::drop_draft(int64_t pos) {
-    if (mtp_ && snap_valid_ && pos == last_pos0_ + 1) {
-        const Geometry& g = g_;
-        const int nm = g.count('M');
-        cudaMemcpyAsync(ssm_state_, ssm_snap_, (size_t) nm * g.ssm_heads * g.ssm_head_dim() * g.ssm_state * sizeof(float),
-                        cudaMemcpyDeviceToDevice, stream_);
-        cudaMemcpyAsync(conv_hist_, conv_snap_, (size_t) nm * std::max(g.ssm_conv - 1, 0) * g.conv_dim() * sizeof(float),
-                        cudaMemcpyDeviceToDevice, stream_);
-    }
-    snap_valid_ = false;
-}
-
 model::Result NemotronSession::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens <= 0) return {model::Status::Refused, "nemotronh: an empty decode window"};
     if (std::string why = core::penalty_refusal(r); !why.empty()) return {model::Status::Refused, why};
@@ -888,20 +881,23 @@ model::Result NemotronSession::decode_window(const model::DecodeRequest& r) {
         mtp_next_ = 0;
         last_pos0_ = -1;
     }
-    drop_draft(r.pos);
+    rewind_to(r.pos);
     std::string err;
-    snap_rows_ = mtp_ && r.n_tokens >= 2;
+    aside_ = ssm_next_ && r.n_tokens >= 2;
     const bool ran = run(r.tokens, r.n_tokens, r.pos, rows, err);
-    snap_rows_ = false;
+    const bool aside = aside_;
+    aside_ = false;
     if (!ran) return {model::Status::Error, err};
+    if (aside) std::swap(ssm_state_, ssm_next_);
+    rewindable_ = aside;
+    last_pos0_ = r.pos;
+    last_T_ = r.n_tokens;
     if (mtp_) {
         keep_hidden(cur_->x, 0, r.n_tokens, r.pos);
-        last_pos0_ = r.pos;
-        last_T_ = r.n_tokens;
         last_tokens_.assign(r.tokens, r.tokens + r.n_tokens);
-        snap_valid_ = r.n_tokens >= 2;
     }
     if (!head_.draw({rows_, stream_}, r, rows, kMaxWindow, sampling_, pick_, err)) return {model::Status::Error, "nemotronh: " + err};
+    if (drafter_) drafter_->commit(r.pos, r.n_tokens, stream_);   // in the draw's shadow
     // the draw waited for the stream: the window's lookup counts are here
     if (core::ExpertTier* t = model_.tier(); t && !resident_.collect(*t, stream_, err)) return {model::Status::Error, "nemotronh: " + err};
     return {};
@@ -919,7 +915,8 @@ model::Result NemotronSession::prefill_chunk(const model::PrefillRequest& r) {
         mtp_next_ = 0;
         last_pos0_ = -1;
     }
-    drop_draft(r.pos);
+    rewind_to(r.pos);
+    rewindable_ = false;
     std::string err;
     for (int done = 0; done < r.n_tokens;) {
         const int left = r.n_tokens - done;
@@ -928,6 +925,7 @@ model::Result NemotronSession::prefill_chunk(const model::PrefillRequest& r) {
         const int piece = span ? std::min(kPromptSpan, left) : std::min(kMaxWindow, left);
         const bool ok = span ? run_span(r.tokens + done, piece, r.pos + done, err) : run(r.tokens + done, piece, r.pos + done, 1, err);
         if (!ok) return {model::Status::Error, err};
+        if (drafter_ && !span) drafter_->commit(r.pos + done, piece, stream_);
         if (mtp_ && !span && !mtp_prompt(r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
         done += piece;
         if (r.progress) r.progress(done);

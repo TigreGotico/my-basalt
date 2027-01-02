@@ -125,6 +125,8 @@ def parse_args(description):
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
+    ap.add_argument("--drafter-type", choices=("bf16", "q8_0", "nvfp4"), help="with --dflash2 into a nemotronh pack: the "
+                    "type of the drafter's matrices (default bf16; nvfp4 keeps Q8_0 where a matrix has no 128-row tile)")
     ap.add_argument("--trunk", choices=("q8", "bf16"),
                     help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
                          "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "

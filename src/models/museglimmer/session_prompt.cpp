@@ -42,7 +42,7 @@ void Session::drain_split_prompt_error(const char* reason) const {
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
 // the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
-// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
+// reaches its rows (DraftRing::reaches), so its taps and its commit are left out and the rings start again after it. One
 // that ends before that stop gives no logits and leaves only its keys and values (and its taps, where they are taken),
 // also when a stop ends the read there: the rows after it, a decode window and a saved state read nothing else of it. So
 // the model's last layer ends at them (PromptPath::forward's kv_only).
@@ -92,16 +92,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const bool drafted = ds_ && ds_->reaches(at, n, end);
             const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
-            const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
+            const bool next_drafted = next && ds_ && ds_->reaches(at + n, next, end);
             const bool kv_only = at + n < end;
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only, pics);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
-                else if (ds_) note_skip(*ds_, at, n);
+                else if (ds_) ds_->skip(at, n);
             } catch (const std::exception& e) {
                 drain_split_prompt_error(e.what());
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};

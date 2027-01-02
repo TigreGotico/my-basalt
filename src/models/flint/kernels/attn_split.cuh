@@ -1,5 +1,5 @@
 // src/models/flint/kernels/attn_split.cuh - the decode attention: attn_mma.cu launches the chunks (attn128_split.cuh), attn.cu
-// merges them.
+// has the shared kernel merge them.
 #pragma once
 
 #include "basalt/kernels/attn128_split.cuh"

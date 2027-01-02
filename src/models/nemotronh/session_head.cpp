@@ -4,7 +4,9 @@
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/expert_sum.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "models/nemotronh/kernels/ops.hpp"
@@ -17,6 +19,32 @@
 #include <vector>
 
 namespace basalt::models::nemotronh {
+
+// A window's routed experts, every one on the card: one call over as many rows as its buffers hold, so an expert that several
+// rows route to reads its weights once.  The sum then takes the rows a block at a time.
+void NemotronSession::resident_moe(int layer, const kernels::NativeExpertLayout& L, const float* lat, int T, float* esum) {
+    const int W = g_.expert_io(), K = g_.n_used, at_once = kMaxSumRows / K;
+    Scratch* s = cur_;
+    for (int t0 = 0; t0 < T; t0 += at_once) {
+        const int nt = std::min(at_once, T - t0);
+        kernels::native_quantize_q8_1(lat + (size_t) t0 * W, x_q8_, W, nt, stream_);
+        resident_.run(layer, L, s->rids + (size_t) t0 * K, nt, K, x_q8_, ex_scr_, ex_rows_, stream_);
+        for (int b = 0; b < nt; b += kBlockTokens) {
+            const int nb = std::min(kBlockTokens, nt - b), row = t0 + b;
+            RowPtrs rp{};
+            for (int r = 0; r < nb * K; ++r) rp.p[r] = ex_rows_ + (size_t) (b * K + r) * W;
+            weighted_sum_block(rp, s->rweights + (size_t) row * K, nb, K, W, esum + (size_t) row * W, stream_);
+        }
+    }
+}
+
+uint64_t state_bytes(const Geometry& g, uint64_t context) {
+    const uint64_t nm = (uint64_t) g.count('M'), na = (uint64_t) g.count('*');
+    const uint64_t ssm = nm * (uint64_t) g.ssm_heads * g.ssm_head_dim() * g.ssm_state * sizeof(float);
+    const uint64_t conv = nm * (uint64_t) std::max(g.ssm_conv - 1, 0) * g.conv_dim() * sizeof(float);
+    const uint64_t kv = na * 2ull * context * (uint64_t) g.n_head_kv * g.head_dim * sizeof(uint16_t);
+    return ssm + conv + kv;
+}
 
 // Whether this window's MoE layers run with every expert on the card, and the log's word of it.
 void NemotronSession::begin_moe() {
@@ -157,8 +185,82 @@ bool NemotronSession::mtp_prompt(const int32_t* tokens, int T, int64_t pos, std:
     return true;
 }
 
+bool NemotronSession::open_rewind(std::string& err) {
+    const Geometry& g = g_;
+    const size_t nm = (size_t) g.count('M');
+    if (!nm) return true;
+    const size_t state = nm * g.ssm_heads * g.ssm_head_dim() * g.ssm_state, row = nm * g.conv_dim();
+    const size_t hist = row * std::max(g.ssm_conv - 1, 1);
+    return ck(cudaMalloc(reinterpret_cast<void**>(&ssm_next_), state * sizeof(float)), "the drafted window's states", err) &&
+           ck(cudaMalloc(reinterpret_cast<void**>(&hist_old_), hist * sizeof(float)), "the drafted window's histories", err) &&
+           ck(cudaMalloc(reinterpret_cast<void**>(&kept_in_), row * kMaxWindow * sizeof(float)), "the drafted window's rows", err) &&
+           ck(cudaMalloc(reinterpret_cast<void**>(&kept_xbc_), row * kMaxWindow * sizeof(float)), "the drafted window's rows", err) &&
+           ck(cudaMalloc(reinterpret_cast<void**>(&kept_dt_), nm * kMaxWindow * g.ssm_heads * sizeof(float)),
+              "the drafted window's time steps", err);
+}
+
+void NemotronSession::rewind(int keep) {
+    if (!rewindable_ || keep < 0 || keep >= last_T_) return;
+    rewindable_ = false;
+    const Geometry& g = g_;
+    const int C = g.conv_dim(), K = g.ssm_conv, H = g.ssm_heads, P = g.ssm_head_dim(), G = g.ssm_groups, N = g.ssm_state;
+    const size_t state = (size_t) H * P * N, hist = (size_t) std::max(K - 1, 0) * C;
+    std::string err;
+    for (int l = 0; l < g.n_layers; ++l) {
+        const int mi = mamba_index_[(size_t) l];
+        if (mi < 0) continue;
+        float* now = ssm_state_ + (size_t) mi * state;
+        float* before = ssm_next_ + (size_t) mi * state;
+        const size_t at = (size_t) mi * kMaxWindow;
+        float* h = conv_hist_ + (size_t) mi * hist;
+        cudaMemcpyAsync(h, hist_old_ + (size_t) mi * hist, hist * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+        if (!keep) {
+            cudaMemcpyAsync(now, before, state * sizeof(float), cudaMemcpyDeviceToDevice, stream_);
+            continue;
+        }
+        conv_hist_update(h, kept_in_ + at * C, C, keep, C, K, stream_);
+        // the window's own scan over the kept rows, from the states before it: the bits a window of `keep` rows leaves
+        const DevTensor *a = need(l, "ssm_a", err), *d = need(l, "ssm_d", err), *dtb = need(l, "ssm_dt.bias", err);
+        ssd_scan(kept_xbc_ + at * C, kept_dt_ + at * H, H, (const float*) a->ptr, (const float*) d->ptr, (const float*) dtb->ptr,
+                 before, s_->y, keep, H, P, G, N, stream_, now);
+    }
+}
+
+void NemotronSession::rewind_to(int64_t pos) {
+    if (rewindable_ && pos >= last_pos0_ && pos < last_pos0_ + last_T_) rewind((int) (pos - last_pos0_));
+    rewindable_ = false;
+}
+
+model::Result NemotronSession::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<NemotronSession*>(sessions[i]);
+        if (!s || &s->model_ != &model_) return {model::Status::Error, "nemotronh: the rows of a session of another model"};
+        s->rewind(kept[i]);
+    }
+    return {};
+}
+
 model::Result NemotronSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     draft_ready_ = false;
+    drafts_pending_ = 0;
+    if (drafter_) {
+        const int B = drafter_->block();
+        if (n < 1 || !drafter_->ready(pos) || (uint64_t) pos + (uint64_t) B > context_) return {};
+        std::string err;
+        const DevTensor* head = need(-1, "output.weight", err);
+        int32_t tokens[kMaxWindow];
+        std::fill(tokens, tokens + B, model_.geo().draft.mask_id);
+        tokens[0] = anchor;
+        cur_ = s_.get();
+        wide_ = false;
+        if (!head || !embed(tokens, B, drafter_->input(), err) ||
+            !proj(head, drafter_->rows(pos, stream_), drafter_->logits(), B - 1, g_.n_vocab, g_.n_embd, err))
+            return {model::Status::Error, err};
+        drafter_->pick(anchor, stream_);
+        if (!ck(cudaGetLastError(), "the drafter", err)) return {model::Status::Error, err};
+        drafts_pending_ = B - 1;
+        return {};
+    }
     if (!mtp_ || n < 1 || pos < 1) return {};
     const Geometry& g = g_;
     const int E = g.n_embd;
@@ -194,6 +296,16 @@ model::Result NemotronSession::draft_begin(int32_t anchor, int64_t pos, int n) {
 
 model::Result NemotronSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
+    if (drafts_pending_) {
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "nemotronh: the drafter failed"};
+        n = std::min(drafts_pending_, max_n);
+        for (int i = 0; i < n; ++i) {
+            ids[i] = drafter_->ids()[i];
+            if (conf) conf[i] = drafter_->conf()[i];
+        }
+        drafts_pending_ = 0;
+        return {};
+    }
     if (!draft_ready_) return {};
     n = std::min(max_n, 1);   // one MTP block, one draft
     if (n > 0) {
@@ -206,6 +318,24 @@ model::Result NemotronSession::draft_end(int32_t* ids, float* conf, int max_n, i
 
 void NemotronSession::end_prompt() {
     if (core::ExpertTier* t = model_.tier()) t->grow();
+}
+
+void NemotronSession::finish_pending() {
+    if (!pend_ || !pend_->on) return;
+    core::ExpertTier* tier = model_.tier();
+    tier->finish_cpu();
+    pend_->jw.raise();
+    tier->promote(pend_->layer, pend_->lk);
+    pend_->on = false;
+}
+
+void NemotronSession::reset_states() {
+    rewindable_ = false;   // a window to take back belongs to the conversation that ends here
+    if (drafter_) drafter_->reset();
+    const Geometry& g = g_;
+    const int nm = g.count('M');
+    if (ssm_state_) cudaMemsetAsync(ssm_state_, 0, (size_t) nm * g.ssm_heads * g.ssm_head_dim() * g.ssm_state * sizeof(float), stream_);
+    if (conv_hist_) cudaMemsetAsync(conv_hist_, 0, (size_t) nm * std::max(g.ssm_conv - 1, 0) * g.conv_dim() * sizeof(float), stream_);
 }
 
 }  // namespace basalt::models::nemotronh

@@ -60,7 +60,9 @@ public:
     }
     /// The MTP block drafts: the start asked for windows of two rows or more (`--spec`) and the pack carries the block
     /// (attention, then a MoE) after the main stack.
-    bool mtp_on() const { return req_.spec >= 2 && pack_.geo.nextn_kinds == "*E"; }
+    bool mtp_on() const { return req_.spec >= 2 && !drafter_on() && pack_.geo.nextn_kinds == "*E"; }
+    /// The pack's DFlash 2 drafter drafts: the start asked for windows of two rows or more and the pack carries it.
+    bool drafter_on() const { return req_.spec >= 2 && pack_.geo.draft.n_layers > 0; }
     uint64_t cache_bytes() const { return cache_bytes_; }
     int64_t context() const { return context_; }
 

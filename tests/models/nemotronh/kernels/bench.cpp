@@ -1,6 +1,7 @@
 // tests/models/nemotronh/kernels/bench.cpp - the nemotronh kernels' own cost: microseconds per call and the GB/s over
 // the bytes each call must move, at Nemotron 3 Super's geometry, decode-sized (one token) and window-sized (eight).
 // Not a correctness test - nemotronh_ops_parity is that.
+#include "basalt/kernels/attn128.hpp"
 #include "models/nemotronh/kernels/ops.hpp"
 
 #include <cuda_runtime.h>
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numeric>
 #include <cstdlib>
 #include <functional>
 #include <vector>
@@ -132,7 +134,19 @@ int main() {
             cudaMemset(q, 0, (size_t) T * NH * HD * 4);
             const int64_t pos0 = ctx - T;
             std::snprintf(shape, sizeof shape, "%d tok, %dk cells", T, ctx / 1024);
-            const double us = microseconds_per_call([&] { n::attn128(q, kc, vc, o, pos0, T, NH, NKV, 0); }, ctx > 8192 ? 20 : kIters);
+            int32_t at[8], *dat;
+            std::iota(at, at + T, (int32_t) pos0);
+            cudaMalloc((void**) &dat, (size_t) T * 4);
+            cudaMemcpy(dat, at, (size_t) T * 4, cudaMemcpyHostToDevice);
+            float* scr = d_alloc(basalt::kernels::attn128_scratch_floats(T, NH) * 4);
+            basalt::kernels::Attn128Segs kv;
+            kv.c[0] = {kc, vc, ctx, NKV * HD * 2};
+            const double us = microseconds_per_call([&] {
+                basalt::kernels::attn128_chunks(q, dat, {NH, NKV}, kv, ctx, scr, T, 0);
+                basalt::kernels::attn128_merge({dat, nullptr, {NH, NKV}, scr, o, nullptr}, T, 0);
+            }, ctx > 8192 ? 20 : kIters);
+            cudaFree(dat);
+            cudaFree(scr);
             report("attn128", shape, us, (double) ctx * NKV * HD * 2 * 2 + (double) T * NH * HD * 8);
             cudaFree(kc); cudaFree(vc); cudaFree(q); cudaFree(o);
         }

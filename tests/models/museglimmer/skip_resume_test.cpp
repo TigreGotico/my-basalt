@@ -1,12 +1,12 @@
 // tests/models/museglimmer/skip_resume_test.cpp - a read stopped right after prompt chunks that passed the drafter by
-// (note_skip), then resumed by a read that stops sooner than the first one would have, against one session that reads the
+// (DraftRing::skip), then resumed by a read that stops sooner than the first one would have, against one session that reads the
 // same final prompt whole, then one chunk a call, which passes nothing by. All three then decode greedily with their own
 // drafter and must give the same token ids and the same drafts: the first block after the stop reads only rows above the
 // last chunk the stopped read took. That read ends after chunk 0, or after chunk 1 on a split whose main card had started
 // that chunk already (split_ahead: chunk 0 leaves no taps to hold). The resumed read's stop is put at the ring boundary
 // of its last chunk and one row either side: a chunk passes the drafter by when its end plus the rings' cells is at
 // most the read's stop
-// (draft_reaches), so at the boundary B = that end + cells the whole read skips it too, one row before B the whole read
+// (DraftRing::reaches), so at the boundary B = that end + cells the whole read skips it too, one row before B the whole read
 // drafts it while the resumed one cannot, and one row after B both skip it.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU (two for the split); a
 // token file (comma-separated ids, data/bench/museglimmer/prefill.ids) as the second argument gives the prompt real text,

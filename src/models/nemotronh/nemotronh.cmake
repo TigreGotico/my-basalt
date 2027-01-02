@@ -7,6 +7,7 @@
 add_library(model_nemotronh STATIC src/models/nemotronh/adapter.cpp src/models/nemotronh/pack.cpp
                                    src/models/nemotronh/model.cpp src/models/nemotronh/session.cpp
                                    src/models/nemotronh/session_head.cpp
+                                   src/models/nemotronh/drafter.cpp
                                    src/models/nemotronh/kernels/ops.cu)
 target_include_directories(model_nemotronh PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -17,6 +18,11 @@ if(BUILD_TESTING)
   target_include_directories(nemotronh_ops_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(nemotronh_ops_parity PRIVATE model_nemotronh ${_gpu_runtime_target})
   basalt_gpu_test(NAME nemotronh_ops_parity COMMAND nemotronh_ops_parity)
+  # one drafter block over given inputs, for drafter_block.py
+  add_executable(nemotronh_drafter_block tests/models/nemotronh/drafter_block.cpp)
+  target_include_directories(nemotronh_drafter_block PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(nemotronh_drafter_block PRIVATE models model_nemotronh ${_gpu_runtime_target} warnings)
+  basalt_embed_manifest(nemotronh_drafter_block)
   # the engine over a tiny pack the test makes (GPU; needs numpy, else skipped)
   find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
@@ -32,7 +38,14 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME nemotronh_resident_parity
                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/nemotronh/resident_parity.py
                             $<TARGET_FILE:basalt> $<TARGET_FILE:penalty_window>)
-    set_tests_properties(nemotronh_first_request nemotronh_prompt_path nemotronh_penalty_request nemotronh_resident_parity
+    basalt_gpu_test(NAME nemotronh_drafted
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/nemotronh/drafted.py
+                            $<TARGET_FILE:basalt>)
+    basalt_gpu_test(NAME nemotronh_drafter_block
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/models/nemotronh/drafter_block.py
+                            $<TARGET_FILE:nemotronh_drafter_block>)
+    set_tests_properties(nemotronh_drafter_block nemotronh_drafted nemotronh_first_request nemotronh_prompt_path
+                         nemotronh_penalty_request nemotronh_resident_parity
                          PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
   endif()
   # the kernels' own cost at Super's geometry: us per call and GB/s over the bytes each moves (GPU)

@@ -14,15 +14,19 @@
 // and selects nothing in the engine.
 #include "models/nemotronh/adapter.hpp"
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
 #include "pretok_cased.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/nemotronh/meta.hpp"
 #include "models/nemotronh/model.hpp"
+#include "models/nemotronh/session.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <string>
 
 namespace basalt::models::nemotronh {
 namespace {
@@ -33,6 +37,18 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemotronModel>(); }
+
+    // the pack's DFlash 2 drafter runs in windows of its block unless --spec says otherwise (0 or 1: plain decode)
+    int planned_spec(const program::CommonOptions& o) const override {
+        if (o.spec_given) return o.spec;
+        const int block = draft_block(o.model);
+        return block ? block : o.spec;
+    }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.spec_given)
+            if (const int block = draft_block(o.model)) o.spec = block;
+        return std::nullopt;
+    }
 
     // One sequence: the Mamba-2 state and conv history are per sequence and the pass has no batch window.
     int max_slots() const override { return 1; }
@@ -52,6 +68,16 @@ public:
     model::TokenNames token_names() const override { return {{"<|im_end|>"}, "<|im_start|>", "", "", "assistant", "system"}; }
 
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+
+private:
+    // the drafter's block (its widest window) when the pack holds one, else 0
+    static int draft_block(const std::string& path) {
+        core::ModelFile file;
+        std::string err;
+        const core::Json* d = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("dflash2") : nullptr;
+        const core::Json* n = d ? d->get("block_size") : nullptr;
+        return n ? std::min(kMaxWindow, (int) n->num()) : 0;
+    }
 };
 
 }  // namespace

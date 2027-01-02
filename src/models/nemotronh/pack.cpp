@@ -52,6 +52,62 @@ int max_of(const Json* j) {
     return m;
 }
 
+// The drafter's shape and its tensors (named dflash2.*, in the section of that name).
+bool read_drafter(const Json& dj, Pack& p, std::string& err) {
+    DraftGeometry& d = p.geo.draft;
+    const Geometry& g = p.geo;
+    auto at = [&](const char* k) { return num_or(dj.get(k), 0); };
+    d.n_layers = (int) at("block_count");
+    d.block = (int) at("block_size");
+    d.mask_id = (int32_t) at("mask_token_id");
+    d.conv_group = (int) at("conv_group");
+    d.rank = (int) at("selector_rank");
+    d.top_k = (int) at("selector_top_k");
+    d.window = (int64_t) at("sliding_window");
+    d.n_head = (int) at("head_count");
+    d.n_kv = (int) at("head_count_kv");
+    d.head_dim = (int) at("key_length");
+    d.ff = (int) at("feed_forward_length");
+    d.rope_theta = (float) at("rope_freq_base");
+    d.eps = (float) at("rms_eps");
+    if (const Json* j = dj.get("causal"); j && j->type == Json::Type::Bool) d.causal = j->b;
+    if (const Json* j = dj.get("target_layers"); j && j->is_array())
+        for (const Json& x : j->items) d.taps.push_back((int) x.num());
+    const Json* tj = dj.get("tensors");
+    const core::ModelFile::Section* sec = p.file.find("dflash2");
+    if (d.n_layers < 1 || d.block < 2 || d.window < 1 || d.n_kv < 1 || d.n_head % d.n_kv || d.head_dim != 128 || d.ff < 1 ||
+        d.conv_group < 1 || g.n_embd % d.conv_group || d.rank < 1 || d.rank % 32 || d.rank > 1024 || d.top_k < 1 || d.top_k > 64 || d.mask_id < 0 || d.mask_id >= g.n_vocab ||
+        d.taps.empty() || !tj || !tj->is_object() || !sec) {
+        err = "does not describe a drafter this engine runs";
+        return false;
+    }
+    for (int l : d.taps)
+        if (l < 0 || l >= g.n_layers) {
+            err = "taps layer " + std::to_string(l) + " of " + std::to_string(g.n_layers);
+            return false;
+        }
+    for (const auto& [name, t] : tj->members) {
+        TensorRef r;
+        r.name = "dflash2." + name;
+        const Json* type = t.get("type");
+        const bool vec = name.ends_with("norm.weight") || name.ends_with(".base");
+        const bool f32 = vec || name.ends_with(".scale");
+        const bool book = name == "selector.pred" || name == "selector.succ";   // read by row, not multiplied
+        const std::string kind = type ? type->s : "";
+        if (f32 ? kind != "F32" : kind != "BF16" && (book || (kind != "Q8_PLANES" && kind != "NVFP4_PLANES"))) {
+            err = name + " is " + kind + ", which the drafter does not read";
+            return false;
+        }
+        r.type = f32 ? 0 : kind == "BF16" ? 30 : kind == "Q8_PLANES" ? kQ8Planes : kNvfp4Planes;
+        if (const Json* sh = t.get("shape"))
+            for (const Json& x : sh->items) r.shape.push_back(x.u64());
+        r.bytes = (uint64_t) num_or(t.get("bytes"), 0);
+        r.offset = sec->offset + (uint64_t) num_or(t.get("offset"), 0);
+        p.tensors.emplace(r.name, std::move(r));
+    }
+    return true;
+}
+
 }  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
@@ -158,6 +214,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    if (const Json* dj = meta.get("dflash2"); dj && dj->is_object() && !read_drafter(*dj, p, err)) {
+        err = path + ": meta.dflash2 " + err;
+        return false;
     }
     if (g.count('E') > 0) {
         p.experts_range = p.file.range("experts");

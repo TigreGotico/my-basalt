@@ -56,4 +56,19 @@ void attn128_prompt(const Attn128Prompt& a, int rows, void* stream);
 void attn128_chunks(const float* q, const int32_t* pos, const Attn128Shape& sh, const Attn128Segs& kv, int64_t max_keys,
                     float* scratch, int rows, void* stream);
 
+/// The floats of attn128_chunks' scratch for `rows` rows.
+size_t attn128_scratch_floats(int rows, int n_head);
+
+/// What attn128_merge reads and writes: each row's chunks merged in chunk order, with `sinks` as Attn128Prompt's. The
+/// rows' outputs [rows][n_head][128] go to `out` in fp32 or, with `out` null, to `bf16`.
+struct Attn128Merge {
+    const int32_t* pos = nullptr;
+    const float* sinks = nullptr;
+    Attn128Shape sh;
+    const float* scratch = nullptr;
+    float* out = nullptr;
+    uint16_t* bf16 = nullptr;
+};
+void attn128_merge(const Attn128Merge& m, int rows, void* stream);
+
 }  // namespace basalt::kernels

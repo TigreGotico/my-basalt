@@ -37,6 +37,40 @@ Measured by us on an RTX 5090 with 96 GB of RAM, in Dolerite (or in Basalt, whic
 
 What the file types and bits mean: [choosing a file](../choosing-a-file.md).
 
+## Speed
+
+<!-- nemotron-speed:begin -->
+Output tokens per second of the Cascade 3 30B NVFP4 file, on an RTX 5090 at 600 W.
+
+One greedy request of 300 output tokens (temperature 0) after a long prompt, sent twice; the second reply is timed at the client, from its first token to its last. Default settings, 32,768 tokens of context, no other program on the card. The prompts of llama.cpp are one token longer.
+
+| Prompt tokens | Dolerite | llama.cpp, Q8_0 with Q4_0 experts | llama.cpp, Q4_0 |
+| ---: | ---: | ---: | ---: |
+| 201 | 366 | 373 | 423 |
+| 4,060 | 359 | 363 | 409 |
+| 15,190 | 343 | 360 | 405 |
+| 30,697 | 322 | 351 | 392 |
+
+Measured at: Dolerite, commit `6380caa78` with `--spec 0`; llama.cpp, Q8_0 with Q4_0 experts, commit `7635c1fd4` with `-fa on -ub 2048 -b 2048`; llama.cpp, Q4_0, commit `7635c1fd4` with `-fa on -ub 2048 -b 2048`.
+
+Dolerite with its [DFlash 2 drafter](#drafter) and without it (`--spec 0`), at commit `b8e6ae8ca`. One request of 600 output tokens after a short prompt, at temperature 0.6 with seed 1. Each value is the mean of two requests.
+
+| Text | Plain | With the drafter |
+| :--- | ---: | ---: |
+| Code | 352 | 446 |
+| English prose | 353 | 357 |
+| Portuguese prose | 353 | 315 |
+<!-- nemotron-speed:end -->
+
+The Write and Read columns of the file table come from another method, given in [Benchmarks](../benchmarks.md). Do not
+compare them with the two tables here.
+
+llama.cpp runs without a drafter. Its "Q8_0 with Q4_0 experts" file has the bit widths of the Dolerite file. It is made
+from the Q4_0 file, so only its speed means something. Its Q4_0 file has fewer bits.
+
+The drafter gains on code. It gains nothing on English prose and it is slower than plain decoding on Portuguese prose.
+`--spec 0` turns it off.
+
 ## Layers
 
 Three kinds of layer in the order the checkpoint's `hybrid_override_pattern` (3.5: the `layers_block_type` list, `mamba` or `linear_attention`, `attention` or `full_attention`, `moe`) gives, each `x + mixer(rms_norm(x))`:
@@ -77,6 +111,14 @@ takes (Q8_0, Q6_K, IQ4_NL, IQ4_XS); the load refuses another.
 The tokenizer is tekken's split (o200k's case-aware expression, no contractions, one digit a piece), which llama.cpp
 names `pixtral`, with merges ignored for a piece that is a vocabulary entry.
 
+### Drafter
+
+`tools/convert/convert.py --dflash2 DRAFTER_DIR --into PACK --undo-dir DIR` adds a DFlash 2 drafter to a pack;
+`--roll-back` takes it out. The drafter for Cascade 3 30B-A3B is
+[leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2),
+trained by leventct, licence openmdw-1.1. The pack keeps its BF16 matrices as released, and records its source and
+licence.
+
 ## Running
 
 The routed experts live in the expert tier: in RAM, with the copies the card has room for. The dense part, the
@@ -94,8 +136,13 @@ caches and the window scratch stay on the main card.
 - `--spec 2`: the pack's MTP block drafts one token a window. It reads the main model's hidden state after the final
   norm and the embedding of the token after it (`eh_proj` over the embedding, then the hidden state), keeps an
   attention cache of its own over the prompt and the reply, and its experts join the expert tier. A two-row window
-  keeps the Mamba-2 states and conv histories after its first row; a dropped draft takes them back there. Off
+  writes its Mamba-2 states aside; when the draft is dropped, the kept row is scanned again from the states before the
+  window. Off
   without `--spec`: the block's experts then take no VRAM.
+- A pack with a DFlash 2 block drafter drafts in windows of its block, 8 tokens, unless `--spec` says otherwise
+  (0 or 1: plain decode). The drafter reads the residual after the layers it was trained on and proposes the next 7
+  tokens; the model checks each one, so the drafts change only the speed. Rejected rows are taken back: the window
+  writes its Mamba-2 states aside, and the kept rows are scanned again from the states before it.
 - The Mamba-2 state only moves forward, so the session keeps no checkpoints: a request that does not continue the
   last one reads its prompt from the start. Parking a conversation and the prompt cache do not apply.
 - Temperature, top-k, top-p, min-p, the repetition, presence and frequency penalties, logit bias and grammars work.
@@ -109,7 +156,8 @@ dropped unless the request keeps it (`preserve_reasoning`, the template's `trunc
 
 ## Parity
 
-The model's kernels (the conv and its history, the scan, the gated norm, the attention, relu^2, the expert sum) are
+The model's kernels (the conv and its history, the scan, the gated norm, relu^2, the expert sum) and the shared
+attention are
 checked against double CPU references at Super's geometry by `nemotronh_ops_parity`, the scan also token by token
 against a whole window. The relu^2 experts, NVFP4 and IQ4_XS/IQ4_NL, are checked CPU against GPU against a plain
 reference by `native_expert_parity_nemotronh`. Quality against a reference: [precision](../precision/nemotron-3.md).

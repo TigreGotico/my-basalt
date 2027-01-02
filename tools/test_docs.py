@@ -8,6 +8,7 @@ sys.path[:0] = [str(ROOT / "docs/img"), str(ROOT / "tools")]
 
 import check_docs  # noqa: E402
 import model_files_table  # noqa: E402
+import nemotron_speed_table  # noqa: E402
 import speed_table  # noqa: E402
 
 PAGES = ["README.md", "AGENTS.md"]
@@ -24,6 +25,10 @@ def test_pages():
 
 def test_speed_follows_the_result_file():
     assert speed_table.stale() == []
+
+
+def test_nemotron_speed_follows_its_result_file():
+    assert nemotron_speed_table.stale() == []
 
 
 def test_file_tables_give_the_speeds_of_the_result_file():

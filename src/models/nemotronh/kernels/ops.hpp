@@ -27,11 +27,10 @@ void conv_hist_update(float* hist, const float* in, int ld, int T, int C, int K,
 ///   dt = softplus(dt_raw[t][h] + dt_bias[h]),  S = exp(dt A[h]) S + dt x[t][h] B[t][g]^T,
 ///   y[t][h][p] = sum_n S[p][n] C[t][g][n] + D[h] x[t][h][p],  g = h / (H / G).
 /// `xbc` [T][H*P + 2*G*N] is the conv's output (x, then B, then C); `dt_raw` rows are `ld_dt` floats apart; `y` [T][H*P].
-/// N is a multiple of 32 and P * N / 32 at most 1024. With `snap`, the state after row `snap_row` is also written there
-/// (a drafted window's state after its first row, for a draft the next window does not keep).
+/// N is a multiple of 32 and P * N / 32 at most 1024.  With `next`, the state after the rows goes there and `state` stays as
+/// it was (a drafted window, whose rejected rows are taken back by a scan of the kept ones from `state`).
 void ssd_scan(const float* xbc, const float* dt_raw, int ld_dt, const float* A, const float* D, const float* dt_bias,
-              float* state, float* y, int T, int H, int P, int G, int N, cudaStream_t stream, float* snap = nullptr,
-              int snap_row = -1);
+              float* state, float* y, int T, int H, int P, int G, int N, cudaStream_t stream, float* next = nullptr);
 
 /// out[t][i] = w[i] * rmsnorm_group(y[t][i] * silu(z[t][i])), the RMS taken over each of `groups` equal runs of `n`.
 /// `z` rows are `ld_z` floats apart.
@@ -43,7 +42,8 @@ void gated_group_norm(const float* y, const float* z, int ld_z, const float* w, 
 /// Rows t of `k` and `v` [T][n_kv][hd] into the fp16 cache [cell][n_kv][hd] at cell pos0 + t.
 void kv_write(const float* k, const float* v, uint16_t* kc, uint16_t* vc, int64_t pos0, int T, int n_kv, int hd,
               cudaStream_t stream);
-/// Causal attention: row t (cell pos0 + t) of q [T][n_head][hd] over cells 0 .. pos0 + t of its KV head (head h reads
+
+/// For head counts the shared kernel does not take (attn128_heads_ok). Causal attention: row t (cell pos0 + t) of q [T][n_head][hd] over cells 0 .. pos0 + t of its KV head (head h reads
 /// KV head h / (n_head / n_kv)), softmax at scale 1/sqrt(hd); out [T][n_head][hd]. hd is 128.
 void attn128(const float* q, const uint16_t* kc, const uint16_t* vc, float* out, int64_t pos0, int T, int n_head, int n_kv,
              cudaStream_t stream);

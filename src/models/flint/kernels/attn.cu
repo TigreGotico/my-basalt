@@ -1,5 +1,5 @@
-// src/models/flint/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
-// (basalt/models/flint/kernels.hpp; the chunks in attn_mma.cu).
+// src/models/flint/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention
+// (basalt/models/flint/kernels.hpp; the chunks in attn_mma.cu, their merge shared).
 //
 // A warp holds one head row: lane L the dims [4 L, 4 L + 4), so dim i and its rotary partner i + 64 sit in lanes L and
 // L + 16.
@@ -89,35 +89,6 @@ __global__ void __launch_bounds__(256) prep_kernel(Prep p, int rows) {
     for (int i = 0; i < kD; ++i) o[i] = __float2half_rn(x[i]);
 }
 
-// grid (row * n_head): the row's chunks merged in chunk order with the head's sink, a key of score `sink` and value 0.
-__global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) {
-    bk::pdl_wait();
-    bk::pdl_launch_dependents();
-    __shared__ float wt[kMaxChunks];
-    __shared__ float inv_l;
-    const LayerShape& sh = a.sh;
-    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
-    if (r >= rows) return;
-    const Split sp = split_of(a.pos[r], sh.window);
-    const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * kPart;
-    if (threadIdx.x == 0) {
-        const float sink = a.sinks[head];
-        float M = sink;
-        for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * kPart]);
-        float L = expf(sink - M);
-        for (int c = 0; c < sp.chunks; ++c) {
-            wt[c] = expf(part[(size_t) c * kPart] - M);
-            L += part[(size_t) c * kPart + 1] * wt[c];
-        }
-        inv_l = 1.0f / L;
-    }
-    __syncthreads();
-    const int d = threadIdx.x;
-    float A = 0.f;
-    for (int c = 0; c < sp.chunks; ++c) A += part[(size_t) c * kPart + 2 + d] * wt[c];
-    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * kHeadDim + d] = bk::bf16_from_f32(A * inv_l);
-}
-
 }  // namespace
 
 void check_shape(const LayerShape& sh) {
@@ -148,15 +119,14 @@ void rope_tables(double base, int64_t positions, float* lo, float* hi) {
     }
 }
 
-size_t attn_scratch_floats(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kPart; }
+size_t attn_scratch_floats(int rows, int n_head) { return bk::attn128_scratch_floats(rows, n_head); }
 
 void attn_decode(const Attn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_shape(a.sh);
     cudaStream_t st = (cudaStream_t) stream;
     attn_chunks(a, rows, st);
-    bk::launch_pdl(attn_merge_kernel, dim3((unsigned) (rows * a.sh.n_head)), dim3(kHeadDim), 0, st, a, rows);
-    check("attn_merge");
+    bk::attn128_merge({a.pos, a.sinks, {a.sh.n_head, a.sh.n_kv, a.sh.window}, a.scratch, nullptr, static_cast<uint16_t*>(a.act)}, rows, st);
 }
 
 }  // namespace basalt::models::flint

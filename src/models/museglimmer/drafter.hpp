@@ -5,7 +5,7 @@
 // layer's block of the feature projection as the layer ends (fc.J, NVFP4) and summed, then normed (hidden_norm) and, per
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
 // row a window reads is committed (a rejected draft's row sits at a position the next block writes before it attends),
-// and every prompt chunk but those no block can reach (draft_reaches, note_skip).
+// and every prompt chunk but those no block can reach (DraftRing::reaches, skip).
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
 // token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
 // rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
@@ -20,6 +20,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
+#include "basalt/spec/draft_ring.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include <cuda_runtime.h>
@@ -85,11 +86,8 @@ constexpr int kTreeNodes = 32;   ///< a draft tree's nodes at most (kernels::Dra
 /// on long paths less, which keeps more tokens a window. Only which drafts are verified changes.
 constexpr float kTreeTemp = 1.0f / 0.6f;
 
-struct DraftState {
+struct DraftState : spec::DraftRing {
     std::vector<uint16_t*> dk, dv;   ///< [layer] fp16 [cells][n_kv][hd], position p in cell p % cells
-    int64_t cells = 0;
-    int64_t from = 0;                ///< the lowest position the rings hold for this conversation
-    int64_t end = 0;                 ///< the position after the last committed row
     int32_t* anchor = nullptr;       ///< device: the block's anchor
     int32_t* ids = nullptr;          ///< device [kRows]: the drafts
     float* conf = nullptr;           ///< device [kRows]: their chances
@@ -312,18 +310,12 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
 }
 
 inline void note_reset(DraftState& ds, int64_t pos) {
-    ds.from = ds.end = pos;
+    ds.reset(pos);
     ds.clear_offer();
 }
 
-// Rows were written up to `to`, a draft block's own or rejected ones included. A row at p takes the cell of p - cells, so
-// what they wrapped over is gone, after a rewind too.
-inline void note_written(DraftState& ds, int64_t to) { ds.from = std::max(ds.from, to - ds.cells); }
-
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
-    if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
-    note_written(ds, pos + n);
-    ds.end = pos + n;
+    ds.commit(pos, n);
     ds.clear_offer();
 }
 
@@ -332,14 +324,6 @@ inline void note_rewind(DraftState& ds, int64_t pos) {
     if (pos > ds.end) note_reset(ds, pos);
     else ds.rewind(pos);
 }
-
-// Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts: a block
-// reads the window below its anchor, so rows a ring's cells or more below the stop are out of every block's reach, and
-// the rows read after them take their cells.
-inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
-
-// What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
-inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
 
 /// The floats of a block pass's attention scratch over B rows.
 inline int64_t draft_attn_floats(const DraftGeometry& d, int64_t B) {

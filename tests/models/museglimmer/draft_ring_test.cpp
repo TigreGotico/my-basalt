@@ -56,7 +56,7 @@ struct Ring {
     }
     void block(int64_t pos, int b) {
         for (int64_t p = pos; p < pos + b; ++p) cells[(size_t) (p % ds.cells)] = {p, -2};
-        note_written(ds, pos + b);
+        ds.written(pos + b);
     }
     // the cells of positions [lo, hi) are the conversation's own rows
     bool owns(int64_t lo, int64_t hi) const {
@@ -117,6 +117,19 @@ int main() {
         check(r.ds.from == 4000 && r.ds.end == 4000, "and a rewind below it finds nothing");
         note_rewind(r.ds, 6000);
         check(r.ds.from == 6000 && r.ds.end == 6000, "nor does a position past the last row");
+    }
+    {   // the session calls DraftState::rewind itself
+        DraftState ds;
+        ds.cells = kCells;
+        note_commit(ds, 0, 300);
+        ds.pending = 7;
+        ds.tree_ready = true;
+        ds.tree_offered = 7;
+        ds.rewind(200);
+        check(ds.end == 200 && ds.from == 0 && !ds.pending && !ds.tree_ready && !ds.tree_offered,
+              "a state's rewind drops the last offer");
+        ds.rewind(500);
+        check(ds.end == 200 && ds.from == 0, "and one past the last row leaves the rings as they are");
     }
     {
         check(can_graph_draft(0, 1, kWindow) && can_graph_draft(0, 3 * kWindow, kWindow),

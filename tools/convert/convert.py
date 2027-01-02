@@ -10,6 +10,7 @@
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --dflash2 DFLASH2_DIR --into NEMOTRONH_PACK.basalt --undo-dir DIR [--drafter-type q8_0|nvfp4]
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint DEEPSEEK_V41_DIR --out MODEL.basalt [--stream-shards] [--name NAME] [--workers N] [--force]
@@ -626,6 +627,12 @@ def main():
                 or a.drafter or a.out or a.gguf or a.sections_from:
             ap.error("--dense-i8 with --into takes both, --checkpoint and --undo-dir")
         add_dense_i8(a)
+        return
+    if a.into and a.dflash2:   # a nemotronh pack takes a block drafter
+        if not a.undo_dir or a.out or a.gguf or a.sections_from or a.checkpoint or a.dspark or a.dfly or a.drafter or a.dmtp or a.roll_back:
+            ap.error("--dflash2 with --into takes --undo-dir, --drafter-type and nothing else")
+        from nemotronh_drafter import add_nemotronh_dflash2
+        add_nemotronh_dflash2(a)
         return
     if a.into or a.roll_back or a.undo_dir:
         if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + bool(a.drafter) + bool(a.dmtp) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:

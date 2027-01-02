@@ -67,7 +67,7 @@ bool NemotronModel::load(const std::string& path, core::LoadPlan& plan, std::str
     uint64_t total = 0;
     const int file = plan.file_fd(read_fd_);
     for (const auto& [name, t] : pack_.tensors) {
-        if (name == "token_embd.weight") continue;
+        if (name == "token_embd.weight" || (!drafter_on() && name.starts_with("dflash2."))) continue;
         DevTensor d;
         d.name = name;
         d.type = t.type;
@@ -234,12 +234,12 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
                                   std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "nemotronh: no model path"};
     std::string err;
+    req_ = req;
+    req_.sessions = 1;
     if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "nemotronh: " + err};
     const Geometry& g = geo();
     context_ = req.max_context > 0 ? req.max_context : g.context_length;
     if (context_ <= 0) context_ = 8192;
-    req_ = req;
-    req_.sessions = 1;
     cache_bytes_ = state_bytes(g, (uint64_t) context_);
     std::unique_ptr<model::ModelSession> s = make_session(*this, err);
     if (!s) return {model::Status::Error, err};

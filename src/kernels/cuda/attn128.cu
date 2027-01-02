@@ -9,6 +9,7 @@
 // the next tile loads while the current one is computed. The softmax is online, in fp32, base 2; a prompt row adds its
 // head's sink at the end, a decode row at the chunks' merge.
 #include "basalt/kernels/attn128_split.cuh"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 
@@ -243,6 +244,37 @@ __global__ void __launch_bounds__(RG * 32, 1) attn128_kernel(Args a, int rows) {
     }
 }
 
+// grid (row * n_head): the row's chunks merged in chunk order with the head's sink, a key of score `sink` and value 0.
+__global__ void __launch_bounds__(kHd) attn128_merge_kernel(Attn128Merge a, int rows) {
+    pdl_wait();
+    pdl_launch_dependents();
+    __shared__ float wt[kMaxChunks];
+    __shared__ float inv_l;
+    const Attn128Shape& sh = a.sh;
+    const int r = blockIdx.x / sh.n_head, head = blockIdx.x % sh.n_head;
+    if (r >= rows) return;
+    const Split sp = split_of(a.pos[r], sh.window);
+    const float* part = a.scratch + ((size_t) r * sh.n_head + head) * kMaxChunks * kPart;
+    if (threadIdx.x == 0) {
+        const float sink = a.sinks ? a.sinks[head] : -INFINITY;
+        float M = sink;
+        for (int c = 0; c < sp.chunks; ++c) M = fmaxf(M, part[(size_t) c * kPart]);
+        float L = expf(sink - M);
+        for (int c = 0; c < sp.chunks; ++c) {
+            wt[c] = expf(part[(size_t) c * kPart] - M);
+            L += part[(size_t) c * kPart + 1] * wt[c];
+        }
+        inv_l = 1.0f / L;
+    }
+    __syncthreads();
+    const int d = threadIdx.x;
+    float A = 0.f;
+    for (int c = 0; c < sp.chunks; ++c) A += part[(size_t) c * kPart + 2 + d] * wt[c];
+    const size_t at = ((size_t) r * sh.n_head + head) * kHd + d;
+    if (a.out) a.out[at] = A * inv_l;
+    else a.bf16[at] = bf16_from_f32(A * inv_l);
+}
+
 template <int RG, bool DEC>
 void launch(const Args& a, int rows, dim3 grid, cudaStream_t st) {
     constexpr size_t smem = 2 * kStage * sizeof(__half);
@@ -283,6 +315,15 @@ void attn128_chunks(const float* q, const int32_t* pos, const Attn128Shape& sh, 
     const int64_t keys = sh.window > 0 && max_keys > sh.window ? sh.window : max_keys;
     launch<1, true>(a, rows, dim3((unsigned) chunk_bound(keys), (unsigned) (rows * sh.n_kv)), (cudaStream_t) stream);
     check("attn128_chunks");
+}
+
+size_t attn128_scratch_floats(int rows, int n_head) { return (size_t) rows * n_head * kMaxChunks * kPart; }
+
+void attn128_merge(const Attn128Merge& m, int rows, void* stream) {
+    if (rows <= 0) return;
+    check_heads(m.sh);
+    launch_pdl(attn128_merge_kernel, dim3((unsigned) (rows * m.sh.n_head)), dim3(kHd), 0, (cudaStream_t) stream, m, rows);
+    check("attn128_merge");
 }
 
 }  // namespace basalt::kernels
